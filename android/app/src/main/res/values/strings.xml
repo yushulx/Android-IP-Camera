@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">IP Camera</string>
+
+    <string name="hint_ip">Desktop IP</string>
+    <string name="hint_port">Port</string>
+    <string name="detect">Detect</string>
+    <string name="start">Start</string>
+    <string name="stop">Stop</string>
+
+    <string name="status_idle">Ready</string>
+    <string name="status_searching">Searching for a desktop monitor...</string>
+    <string name="status_no_desktop">No desktop found. Check Wi-Fi or enter the IP manually.</string>
+    <string name="status_found">Found %1$s (%2$s)</string>
+    <string name="status_starting">Starting camera...</string>
+    <string name="status_paused">Stopped</string>
+    <string name="status_permission_denied">Camera permission is required.</string>
+    <string name="status_preview_not_ready">Camera preview is not ready yet. Try again.</string>
+
+    <string name="error_no_ip">Enter the desktop IP or tap Detect.</string>
+    <string name="error_bad_ip">Invalid IP address.</string>
+    <string name="error_bad_port">Invalid port.</string>
+    <string name="choose_desktop">Choose a desktop</string>
+</resources>
