@@ -32,6 +32,12 @@ Desktop (Python 3.12+, PySide6, PyAV)  UDP discovery responder on 5005
   (PLI); the phone retransmits from a one-second cache.
 - Latency: frames are dropped rather than queued; expect roughly 150-250 ms
   glass-to-glass on a clean Wi-Fi LAN.
+- Orientation: the encoder stream is always in sensor orientation, and the caps
+  message carries the rotation the desktop has to apply. The on-phone preview is
+  handled separately: some HALs (MTK) already rotate the preview buffers to the
+  display orientation, visible as a transposed SurfaceTexture transform, so the
+  preview view is only fitted (never rotated blindly, never resized - a
+  TextureView forwards its own size to the camera stream).
 
 See [docs/protocol.md](docs/protocol.md) for the wire format.
 

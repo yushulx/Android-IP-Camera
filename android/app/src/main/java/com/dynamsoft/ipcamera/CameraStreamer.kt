@@ -2,6 +2,7 @@ package com.dynamsoft.ipcamera
 
 import android.app.Activity
 import android.content.Context
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -16,16 +17,25 @@ import android.os.HandlerThread
 import android.util.Log
 import android.util.Range
 import android.util.Size
-import android.view.Gravity
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
-import android.widget.FrameLayout
 import org.json.JSONObject
+import kotlin.math.abs
 
 /**
  * Wires Camera2 (preview + encoder surface) to the H.264 encoder and RTP
  * sender. One instance handles one streaming session.
+ *
+ * Orientation: the camera sensor is mounted sideways, so the encoder stream is
+ * always in sensor orientation; [currentRotation] is sent to the desktop, which
+ * rotates the decoded frames. The preview is different: several HALs (MTK in
+ * particular) already rotate the preview buffers so that they are upright in
+ * the display orientation that was active when the session was configured. That
+ * shows up as a transposed transform matrix on the SurfaceTexture. The preview
+ * therefore must not be rotated again - it only has to be fitted into the view
+ * with the right aspect ratio, plus a correction when the display rotates after
+ * the session was configured.
  */
 class CameraStreamer(
     private val context: Context,
@@ -51,18 +61,27 @@ class CameraStreamer(
     private var previewSize: Size? = null
     private var sensorOrientation = 0
 
+    /** Display rotation that was active when the capture session started. */
+    @Volatile
+    private var sessionDisplayRotation = 0
+
+    /** Rotation the camera already applied to the preview buffers. */
+    @Volatile
+    private var previewBufferRotation = 0
+
+    /** Rotation that makes the encoded stream upright on the current display. */
     @Volatile
     private var currentRotation = 0
 
     @Volatile
     private var running = false
 
-    private val parentLayoutListener = View.OnLayoutChangeListener {
+    private val previewLayoutListener = View.OnLayoutChangeListener {
             _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
         val sizeChanged = right - left != oldRight - oldLeft ||
             bottom - top != oldBottom - oldTop
-        if (running && sizeChanged) {
-            applyPreviewLayout()
+        if (sizeChanged) {
+            applyPreviewTransform()
         }
     }
 
@@ -80,26 +99,22 @@ class CameraStreamer(
             previewSize = size
             sensorOrientation = characteristics
                 .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-            currentRotation =
-                (sensorOrientation - displayRotationDegrees() + 360) % 360
+            sessionDisplayRotation = displayRotationDegrees()
+            currentRotation = computeRotation()
+            previewBufferRotation = expectedBufferRotation()
             Log.i(
                 "CameraStreamer",
-                "sensor=$sensorOrientation display=${displayRotationDegrees()} " +
-                    "rotation=$currentRotation",
+                "sensor=$sensorOrientation display=$sessionDisplayRotation " +
+                    "rotation=$currentRotation bufferRotation=$previewBufferRotation " +
+                    "size=${size.width}x${size.height}",
             )
 
             val texture = previewView.surfaceTexture
                 ?: throw IllegalStateException("Camera preview is not ready")
             texture.setDefaultBufferSize(size.width, size.height)
-            val transformValues = FloatArray(16)
-            texture.getTransformMatrix(transformValues)
-            Log.i(
-                "CameraStreamer",
-                "texture transform=" + transformValues.joinToString(","),
-            )
             previewSurface = Surface(texture)
-            (previewView.parent as? View)?.addOnLayoutChangeListener(parentLayoutListener)
-            applyPreviewLayout()
+            previewView.addOnLayoutChangeListener(previewLayoutListener)
+            applyPreviewTransform()
 
             val rtpSender = RtpSender(
                 host = host,
@@ -140,6 +155,10 @@ class CameraStreamer(
                     device = camera
                     try {
                         createSession(camera, inputSurface, characteristics)
+                        // The buffer transform is only readable once frames flow.
+                        previewView.postDelayed(
+                            { refreshPreviewRotation() }, BUFFER_ROTATION_PROBE_MS
+                        )
                         listener.onStatus(
                             "Streaming to $host:$port (${size.width}x${size.height})"
                         )
@@ -179,7 +198,9 @@ class CameraStreamer(
         encoder = null
         sender?.close()
         sender = null
-        (previewView.parent as? View)?.removeOnLayoutChangeListener(parentLayoutListener)
+        previewView.removeOnLayoutChangeListener(previewLayoutListener)
+        // Keep the last preview transform: the frozen frame keeps the geometry
+        // it had while streaming instead of snapping back to a stretched one.
         previewSurface?.release()
         previewSurface = null
         cameraThread.quitSafely()
@@ -187,46 +208,87 @@ class CameraStreamer(
 
     fun onDisplayRotationChanged() {
         if (!running) return
-        val rotation = (sensorOrientation - displayRotationDegrees() + 360) % 360
-        if (rotation == currentRotation) return
+        val rotation = computeRotation()
+        if (rotation == currentRotation) {
+            applyPreviewTransform()
+            return
+        }
         currentRotation = rotation
-        applyPreviewLayout()
+        Log.i("CameraStreamer", "display rotated, stream rotation=$rotation")
+        applyPreviewTransform()
         sender?.sendCapsNow()
     }
 
-    private fun applyPreviewLayout() {
+    /** Re-reads the transform the camera applied to the preview buffers. */
+    private fun refreshPreviewRotation() {
+        val texture = previewView.surfaceTexture ?: return
+        val values = FloatArray(16)
+        texture.getTransformMatrix(values)
+        val transposed = abs(values[0]) < 0.5f && abs(values[5]) < 0.5f
+        val rotation = when {
+            transposed -> expectedBufferRotation()
+            abs(values[0]) > 0.5f && abs(values[5]) > 0.5f -> 0
+            else -> expectedBufferRotation()
+        }
+        Log.i(
+            "CameraStreamer",
+            "buffer transform=" + values.joinToString(",") +
+                " transposed=$transposed bufferRotation=$rotation",
+        )
+        if (rotation != previewBufferRotation) {
+            previewBufferRotation = rotation
+            applyPreviewTransform()
+        }
+    }
+
+    /**
+     * Rotation the camera is expected to apply to preview buffers: HALs that
+     * rotate the preview make it upright for the display orientation that was
+     * active when the session was configured.
+     */
+    private fun expectedBufferRotation(): Int {
+        return (sensorOrientation - sessionDisplayRotation + 360) % 360
+    }
+
+    /**
+     * Fits the preview into the view without touching the view's layout size
+     * (a TextureView reports its own dimensions to the SurfaceTexture it owns,
+     * so resizing it would change the camera stream size). The matrix cancels
+     * the stretch that TextureView applies when the buffer aspect ratio differs
+     * from the view, rotates the picture by whatever the camera did not rotate
+     * already, and letterboxes it inside the view.
+     */
+    private fun applyPreviewTransform() {
         previewView.post {
             val size = previewSize ?: return@post
-            val parent = previewView.parent as? View ?: return@post
-            val parentWidth = parent.width
-            val parentHeight = parent.height
-            if (parentWidth == 0 || parentHeight == 0) return@post
-            val rotation = currentRotation
-            val aspect = size.width.toFloat() / size.height.toFloat()
-            val viewWidth: Int
-            val viewHeight: Int
-            if (rotation == 0 || rotation == 180) {
-                viewWidth = minOf(parentWidth, (parentHeight * aspect).toInt())
-                viewHeight = (viewWidth / aspect).toInt()
-            } else {
-                viewHeight = minOf(parentWidth, (parentHeight / aspect).toInt())
-                viewWidth = (viewHeight * aspect).toInt()
-            }
-            val params = previewView.layoutParams
-            if (params is FrameLayout.LayoutParams) {
-                if (params.width != viewWidth || params.height != viewHeight ||
-                    params.gravity != Gravity.CENTER
-                ) {
-                    params.width = viewWidth
-                    params.height = viewHeight
-                    params.gravity = Gravity.CENTER
-                    previewView.layoutParams = params
-                }
-            } else {
-                previewView.layoutParams =
-                    FrameLayout.LayoutParams(viewWidth, viewHeight, Gravity.CENTER)
-            }
-            previewView.rotation = rotation.toFloat()
+            val viewWidth = previewView.width
+            val viewHeight = previewView.height
+            if (viewWidth <= 0 || viewHeight <= 0) return@post
+            val bufferRotation = previewBufferRotation
+            val bufferQuarterTurn = bufferRotation == 90 || bufferRotation == 270
+            // Size of the picture as it arrives in the view coordinate space.
+            val contentWidth = if (bufferQuarterTurn) size.height else size.width
+            val contentHeight = if (bufferQuarterTurn) size.width else size.height
+            val rotation = (currentRotation - bufferRotation + 360) % 360
+            val rotatedQuarterTurn = rotation == 90 || rotation == 270
+            val displayWidth = if (rotatedQuarterTurn) contentHeight else contentWidth
+            val displayHeight = if (rotatedQuarterTurn) contentWidth else contentHeight
+            val scale = minOf(
+                viewWidth.toFloat() / displayWidth,
+                viewHeight.toFloat() / displayHeight,
+            )
+            val centerX = viewWidth / 2f
+            val centerY = viewHeight / 2f
+            val matrix = Matrix()
+            matrix.postScale(
+                scale * contentWidth / viewWidth,
+                scale * contentHeight / viewHeight,
+                centerX,
+                centerY,
+            )
+            matrix.postRotate(rotation.toFloat(), centerX, centerY)
+            previewView.setTransform(matrix)
+            previewView.rotation = 0f
         }
     }
 
@@ -237,6 +299,11 @@ class CameraStreamer(
     ) {
         val preview = previewSurface
             ?: throw IllegalStateException("Preview surface is not available")
+        // A TextureView reports its own size to the SurfaceTexture it owns, so
+        // re-assert the stream size right before the camera reads it.
+        previewSize?.let {
+            previewView.surfaceTexture?.setDefaultBufferSize(it.width, it.height)
+        }
         val surfaces = listOf(preview, inputSurface)
         camera.createCaptureSession(
             surfaces,
@@ -265,7 +332,7 @@ class CameraStreamer(
                     ) {
                         builder.set(
                             CaptureRequest.CONTROL_AF_MODE,
-                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
+                            CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
                         )
                     }
                     selectFpsRange(characteristics)?.let {
@@ -326,6 +393,10 @@ class CameraStreamer(
             ?: ranges.maxByOrNull { it.upper }
     }
 
+    private fun computeRotation(): Int {
+        return (sensorOrientation - displayRotationDegrees() + 360) % 360
+    }
+
     private fun displayRotationDegrees(): Int {
         val activity = context as? Activity ?: return 0
         val rotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -345,6 +416,7 @@ class CameraStreamer(
     companion object {
         private const val BITRATE = 2_500_000
         private const val FRAME_RATE = 30
+        private const val BUFFER_ROTATION_PROBE_MS = 400L
         private val PREFERRED_SIZES = listOf(1280 to 720, 960 to 540, 640 to 480)
     }
 }
