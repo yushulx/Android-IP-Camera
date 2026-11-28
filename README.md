@@ -11,6 +11,8 @@ grid.
 This is a ground-up rewrite of the original 2016 sample (raw YUV over TCP +
 Java Swing). The old implementation is preserved in the git history.
 
+**Read the walkthrough:** [Turn an Android Phone into a Private IP Camera with H.264 and a Python Monitor](https://www.dynamsoft.com/codepool/making-android-smart-phone-a-remote-ip-camera.html) — the step-by-step article that explains the encoder, the RTP/RTCP layer and the desktop monitor in this repository.
+
 ## Architecture
 
 ```
